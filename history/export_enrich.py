@@ -13,13 +13,11 @@ left with its battery fields NULL, exactly as it was imported.
 
 from __future__ import annotations
 
-import csv
-import heapq
-import io
 import logging
-import zipfile
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+from export_parser import ordered_samples
 
 _LOGGER = logging.getLogger("xpengmate.export")
 
@@ -33,91 +31,10 @@ ODOMETER_MAX = 2_000_000.0
 TOLERANCE_SECONDS = 5
 
 
-def _float(value: str) -> float | None:
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _members(archive: zipfile.ZipFile, suffix: str) -> list[str]:
-    """The base/_part1/_part2 members for one dataset, in time order.
-
-    The export splits each dataset into a base file and numbered parts that are
-    contiguous and ascending, so the part number is the sort key. (Ordering by
-    the file's *last* characters does not work: the base file ends in `_di`,
-    which sorts after `part1` and `part2` as text.)
-    """
-    names = [n for n in archive.namelist() if suffix in n and n.endswith(".csv")]
-
-    def part(name: str) -> int:
-        stem = Path(name).stem
-        if "_part" not in stem:
-            return 0
-        try:
-            return int(stem.rsplit("_part", 1)[1])
-        except (ValueError, IndexError):
-            return 99
-
-    return sorted(names, key=part)
-
-
-def _rows(archive: zipfile.ZipFile, name: str, fields: dict[str, str]) -> Iterator[tuple[int, dict]]:
-    with archive.open(name) as raw:
-        text = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
-        reader = csv.DictReader(text)
-        for row in reader:
-            try:
-                timer = int(float(row.get("timer") or 0))
-            except (TypeError, ValueError):
-                continue
-            values = {}
-            for key, source in fields.items():
-                values[key] = _float(row.get(source))
-            yield timer, values
-
-
-def _stream(archive: zipfile.ZipFile, members: list[str], fields: dict[str, str]) -> Iterator[tuple[int, dict]]:
-    for name in members:
-        yield from _rows(archive, name, fields)
-
-
-def _merge(
-    left: Iterator[tuple[int, dict]], right: Iterator[tuple[int, dict]]
-) -> Iterator[tuple[int, dict]]:
-    """Inner-join two timer-sorted streams on exactly equal timestamps."""
-    a = next(left, None)
-    b = next(right, None)
-    while a is not None and b is not None:
-        if a[0] < b[0]:
-            a = next(left, None)
-        elif b[0] < a[0]:
-            b = next(right, None)
-        else:
-            yield a[0], {**a[1], **b[1]}
-            a = next(left, None)
-            b = next(right, None)
-
-
-def iter_samples(zip_path: str) -> Iterator[tuple[int, dict]]:
-    """Merged 1 Hz samples: (unix seconds, {soc, odometer_km, range_km})."""
-    with zipfile.ZipFile(zip_path) as archive:
-        operation = _stream(
-            archive,
-            _members(archive, "driving_operation_di"),
-            {"odometer_km": "cdcu_totalodometer"},
-        )
-        energy = _stream(
-            archive,
-            _members(archive, "driving_power_energy_di"),
-            {
-                "soc": "ldcu_bms_soc_disp",
-                "range_km": "ldcu_dstbatdisp_dynamic",
-            },
-        )
-        yield from _merge(operation, energy)
+def iter_samples(zip_path: str) -> Iterator[tuple[int | float, dict]]:
+    for timer, row in ordered_samples([zip_path]):
+        yield timer, {"soc": row.get("soc"), "range_km": row.get("range"),
+                      "odometer_km": row.get("odometer")}
 
 
 def _clean(sample: dict) -> tuple[int | None, float | None, float | None]:

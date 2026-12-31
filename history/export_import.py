@@ -3,9 +3,8 @@
 The zips are rolling 30-day windows, so importing several of them describes the
 same drives and charges more than once. This command:
 
-1. parses every zip and merges the windows (`export_parser.merge_exports`), so a
-   drive cut at a window edge is stitched and a drive described twice is kept
-   once;
+1. parses one chronologically ordered stream across all selected exports, so
+   duplicated intervals are integrated only once;
 2. inserts only what is genuinely new: a record that overlaps an existing drive
    or charging session from any source (live logger, EVConduit, a previous
    export) is skipped, because those sources carry richer data - GPS in
@@ -503,6 +502,10 @@ def import_exports(dsn: str, vin: str, usable_kwh: float, paths: list[str]) -> d
 
         merged: MergedExport = parse_files(fresh)
 
+        # The legacy receipt stores integer seconds. Never round its coverage.
+        if any(not float(t).is_integer() for f in merged.files
+               for t in (f.timer_start, f.timer_end) if t is not None):
+            raise ValueError("fractional archive coverage cannot fit the receipt schema")
         importer.import_drives(merged.drives, importer.existing_windows("drives"))
         importer.import_charges(
             merged.charges, importer.existing_windows("charging_processes")
