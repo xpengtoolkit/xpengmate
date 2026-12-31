@@ -50,8 +50,23 @@ class OrderedExportTests(unittest.TestCase):
             self.archive(a, ["1000.10"])
             self.archive(b, ["1000.1"], speed="37")
             for paths in ([a, b], [b, a]):
-                with self.assertRaisesRegex(ValueError, "conflict"):
-                    parse_files(paths)
+                reports = []
+                result = parse_files(paths, report_conflict=reports.append)
+                self.assertEqual(result.conflicts, {"speed": 1})
+                self.assertEqual(reports[0]["field"], "speed")
+                self.assertEqual(len(reports[0]["observations"]), 2)
+                self.assertEqual([r[-1] for r in reports[0]["observations"]], [36, 37])
+
+    def test_conflicting_current_marks_drive_partial_without_losing_distance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = [str(Path(tmp) / (n + ".zip")) for n in "ab"]
+            self.archive(a, [str(1000+t) for t in range(76)])
+            with zipfile.ZipFile(b, "w") as z:
+                z.writestr("driving_power_energy_di.csv","timer,vin,bms_battcurr\n1020,SYNTHETIC,15\n")
+            data = parse_files([b, a])
+            self.assertEqual((len(data.drives), data.drives[0].distance_km), (1,.75))
+            self.assertEqual(data.drives[0].conflicts, {"amp":1})
+            self.assertEqual(data.drives[0].energy_seconds, 74)
 
     def test_blank_nonfinite_unrepresentable_clocks_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
