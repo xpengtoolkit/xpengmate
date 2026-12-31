@@ -18,7 +18,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from import_history import Store, naive_utc
+from import_history import Store, naive_utc, validate_session_curves
 from xpeng_api import ApiError, XpengDataApi, build_curve
 
 _LOGGER = logging.getLogger("xpengmate.history.api")
@@ -36,6 +36,30 @@ def state_intervals(spans: list[dict[str, Any]]) -> list[tuple[datetime, datetim
             continue
         intervals.append((start, end, state))
     return intervals
+
+
+def attach_curves(sessions, curves):
+    by_id = {}
+    for session in sessions:
+        ident = session.get("id")
+        if ident is not None:
+            key = (str(session.get("vin")).upper(), str(ident))
+            if key in by_id:
+                raise ValueError("duplicate charge session identity")
+            by_id[key] = session
+    for curve in curves:
+        key = (str(curve.get("vin")).upper(), str(curve.get("id")))
+        session = by_id.get(key)
+        if session is None or curve.get("id") is None:
+            raise ValueError("charge curve has no matching session")
+        for field in ("started_at", "ended_at"):
+            if curve.get(field) is not None and naive_utc(curve[field]) != naive_utc(session.get(field)):
+                raise ValueError("charge curve clock disagrees with its session")
+        raw = build_curve(curve)
+        if raw is not None:
+            if session.get("curve") is not None and session["curve"] != raw:
+                raise ValueError("conflicting charge curves for the same session")
+            session["curve"] = raw
 
 
 def run() -> int:
@@ -88,19 +112,18 @@ def run() -> int:
         client.requests,
     )
 
-    curves_by_id = {str(curve.get("id")): curve for curve in curves}
-    for session in sessions:
-        curve = curves_by_id.get(str(session.get("id")))
-        if curve is not None:
-            arrays = build_curve(curve)
-            if arrays is not None:
-                session["curve"] = arrays
-                if curve.get("is_dc_fast") is not None:
-                    session["is_dc_fast"] = curve.get("is_dc_fast")
+    try:
+        attach_curves(sessions, curves)
+        validate_session_curves(sessions)
+    except ValueError as exc:
+        _LOGGER.error("Invalid EVConduit charge curve: %s", exc)
+        return 1
 
     store = Store(dsn, vin, float(os.environ.get("XPENG_USABLE_BATTERY_KWH", "87.5")))
     try:
         store.prepare()
+        if any(s.get("curve") is not None for s in sessions):
+            store.conn.execute("SELECT charging_process_id FROM xpengmate_evconduit_curve LIMIT 0")
         removed = store.forget(["charging_process", "drive", "position", "state"])
         _LOGGER.info("Removed %d rows from the previous import", removed)
         live_drives = store.untracked_drives()
@@ -108,8 +131,7 @@ def run() -> int:
         live_positions = store.untracked_position_dates()
         windows = store.insert_drives(trips, live_drives)
         position_times = store.insert_positions(positions, windows, live_positions)
-        created = store.insert_charging_processes(sessions, position_times, live_charges)
-        store.insert_charge_samples(created)
+        store.insert_charging_processes(sessions, position_times, live_charges, curve_source="api")
         store.import_tyre_pressures(tyres)
         intervals = state_intervals(spans)
         store.insert_states(intervals)

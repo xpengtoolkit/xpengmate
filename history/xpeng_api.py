@@ -12,6 +12,8 @@ Resource shapes, timestamps (UTC, ISO 8601 with Z) and error codes follow
 
 from __future__ import annotations
 
+from charge_curve import build_curve
+
 import json
 import logging
 import time
@@ -187,35 +189,4 @@ def _retry_after(error: urllib.error.HTTPError) -> float | None:
     try:
         return max(1.0, float(value))
     except ValueError:
-        return None
-
-
-def build_curve(curve: dict[str, Any]) -> dict[str, list[Any]] | None:
-    """Convert the API's charge-curve sample objects into Store arrays."""
-    samples = curve.get("samples") or []
-    if len(samples) < 2:
-        return None
-    times: list[float] = []
-    power: list[float | None] = []
-    soc: list[float | None] = []
-    volt: list[float | None] = []
-    amp: list[float | None] = []
-    for sample in samples:
-        try:
-            times.append(float(sample.get("t_seconds")))
-        except (TypeError, ValueError):
-            continue
-        power.append(_float(sample.get("power_kw")))
-        soc.append(_float(sample.get("soc_pct")))
-        volt.append(_float(sample.get("pack_volt_v")))
-        amp.append(_float(sample.get("pack_amp_a")))
-    if len(times) < 2:
-        return None
-    return {"t": times, "input_kw": power, "soc": soc, "volt": volt, "amp": amp}
-
-
-def _float(value: Any) -> float | None:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
         return None
