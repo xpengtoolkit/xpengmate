@@ -9,6 +9,14 @@ from export_parser import parse_files, parse_zip
 
 
 class OrderedExportTests(unittest.TestCase):
+    def test_clock_fits_destination_calendar_at_integer_and_fractional_precision(self):
+        from export_parser import _ticks, _seconds
+        for value in ("-62135596801","253402300800","999999999999.01"):
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,"UTC calendar"):
+                _ticks(value)
+        for value in ("-62135596800","253402300799","0"):
+            self.assertEqual(_seconds(_ticks(value)),int(value))
+
     def archive(self, path, times, speed="36"):
         with zipfile.ZipFile(path, "w") as archive:
             data = io.StringIO()

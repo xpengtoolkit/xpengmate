@@ -182,7 +182,11 @@ def _ticks(value: str) -> int:
     if len(frac) > 6:
         raise ValueError("export clock exceeds microsecond precision")
     tick = int(whole) * 1_000_000 + int(frac.ljust(6, "0"))
-    return -tick if sign else tick
+    tick = -tick if sign else tick
+    # UTC datetime(1,1,1) through datetime(9999,12,31,23,59,59,999999).
+    if not -62135596800000000 <= tick <= 253402300799999999:
+        raise ValueError("export clock outside supported UTC calendar")
+    return tick
 
 
 def _seconds(tick: int) -> int | float:
