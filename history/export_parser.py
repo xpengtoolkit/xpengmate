@@ -6,15 +6,9 @@ range, pack volts/amps, charge power) and `driving_status_di` (TPMS, doors).
 There is no GPS in it, so this parser produces drives, charging sessions,
 hourly tyre readings and online/asleep spans - never positions.
 
-Several files are usually imported together because each covers a rolling
-30-day window. The same drive or charge therefore often appears in two files.
-`merge_exports/1` resolves that:
-
-* two records that overlap -> the longer one wins (the same drive described
-  twice);
-* two records that touch at a window boundary -> they are stitched, and the
-  integrated distance/energy is summed (each half measured its own seconds);
-* duplicated samples are never double counted.
+Rolling exports overlap, and rows within a member need not be ordered. Stage
+observations on disk, group equivalent instants, and segment the selected
+files as one timeline. Conflicting values stay unknown; unrelated measurements remain usable.
 
 Values are XPENG's own sentinels and must be dropped, not clamped; the rules are
 the ones measured in the export field reference.
@@ -22,9 +16,14 @@ the ones measured in the export field reference.
 
 from __future__ import annotations
 
-import bisect
 import csv
-import heapq
+import json
+import math
+import re
+import shutil
+import sqlite3
+import tempfile
+from contextlib import closing, contextmanager
 import io
 import logging
 import zipfile
@@ -152,7 +151,7 @@ def _clean_odometer(value: float | None) -> float | None:
 
 
 def _members(archive: zipfile.ZipFile, suffix: str) -> list[str]:
-    """Base file and numbered parts, in time order."""
+    """Base file and numbered parts; physical order is not measurement order."""
     names = [n for n in archive.namelist() if suffix in n and n.endswith(".csv")]
 
     def part(name: str) -> int:
@@ -167,56 +166,131 @@ def _members(archive: zipfile.ZipFile, suffix: str) -> list[str]:
     return sorted(names, key=part)
 
 
-def _stream(archive: zipfile.ZipFile, suffix: str, fields: dict[str, Any]) -> Iterator[tuple[int, dict]]:
-    for name in _members(archive, suffix):
-        with archive.open(name) as raw:
-            reader = csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
-            for row in reader:
-                try:
-                    timer = int(float(row.get("timer") or 0))
-                except (TypeError, ValueError):
-                    continue
-                values: dict[str, Any] = {"vin": row.get("vin") or ""}
-                for key, column in fields.items():
-                    aliases = ENERGY_ALIASES.get(key) if isinstance(fields, dict) else None
-                    candidates = aliases or (column,)
-                    for candidate in candidates:
-                        if candidate in row:
-                            values[key] = _num(row.get(candidate))
-                            break
+_DATASETS = (("driving_operation_di", OPERATION_FIELDS),
+             ("driving_power_energy_di", ENERGY_FIELDS),
+             ("driving_status_di", STATUS_FIELDS))
+_EPOCH = re.compile(r"(-?)([0-9]{1,12})(?:\.([0-9]+))?")
+
+
+def _ticks(value: str) -> int:
+    """Unix seconds, stored as exact integer microseconds (PostgreSQL precision)."""
+    match = _EPOCH.fullmatch((value or "").strip())
+    if not match:
+        raise ValueError("invalid epoch seconds in export")
+    sign, whole, frac = match.groups()
+    frac = (frac or "").rstrip("0")
+    if len(frac) > 6:
+        raise ValueError("export clock exceeds microsecond precision")
+    tick = int(whole) * 1_000_000 + int(frac.ljust(6, "0"))
+    tick = -tick if sign else tick
+    # UTC datetime(1,1,1) through datetime(9999,12,31,23,59,59,999999).
+    if not -62135596800000000 <= tick <= 253402300799999999:
+        raise ValueError("export clock outside supported UTC calendar")
+    return tick
+
+
+def _seconds(tick: int) -> int | float:
+    whole, fraction = divmod(tick, 1_000_000)
+    if not fraction:
+        return whole
+    seconds = tick / 1_000_000
+    # fromtimestamp() is the destination API. Reject clocks it cannot carry.
+    if round(seconds * 1_000_000) != tick:
+        raise ValueError("export clock not representable in destination")
+    return seconds
+
+
+@contextmanager
+def _stage(paths: list[str]):
+    """Private on-disk B-tree; no in-memory all-record sort or unzip to disk."""
+    with tempfile.TemporaryDirectory(prefix="xpeng-export-") as tmp:
+        with closing(sqlite3.connect(Path(tmp) / "samples.db")) as db:
+            db.execute("PRAGMA journal_mode=OFF")  # ephemeral, never reused on error
+            db.execute("PRAGMA cache_size=-8192")
+            pages = min(8 * 1024**3, shutil.disk_usage(tmp).free // 2) // 4096
+            if not pages:
+                raise ValueError("not enough temporary storage for export")
+            db.execute(f"PRAGMA max_page_count={pages}")
+            db.execute("""CREATE TABLE samples (
+                t INTEGER, dataset INTEGER, src INTEGER, part INTEGER, line INTEGER,
+                payload TEXT NOT NULL, PRIMARY KEY(t,dataset,src,part,line)
+            ) WITHOUT ROWID""")
+            for src, path in enumerate(paths):
+                count = 0
+                with zipfile.ZipFile(path) as archive:
+                    for dataset, (suffix, fields) in enumerate(_DATASETS):
+                        for part, member in enumerate(_members(archive, suffix)):
+                            with archive.open(member) as raw:
+                                reader = csv.DictReader(io.TextIOWrapper(
+                                    raw, encoding="utf-8-sig", newline=""))
+                                def observations():
+                                    for row in reader:
+                                        values = {"vin": (row.get("vin") or "").strip().upper()}
+                                        for key, col in fields.items():
+                                            aliases = ENERGY_ALIASES.get(key, (col,))
+                                            raw_value = next((row[x] for x in aliases if row.get(x)), None)
+                                            value = _num(raw_value)
+                                            if value is not None and not math.isfinite(value):
+                                                raise ValueError(f"nonfinite measurement in {suffix}")
+                                            if value is not None:
+                                                values[key] = value
+                                        yield (_ticks(row.get("timer")), dataset, src, part,
+                                               reader.line_num, json.dumps(values, separators=(",", ":")))
+                                db.executemany("INSERT INTO samples VALUES(?,?,?,?,?,?)", observations())
+                                count += reader.line_num - 1 if reader.line_num else 0
+                if not count:
+                    raise ValueError("export has no recognized observations")
+            yield db
+
+
+def _ordered(db, source=None, report_conflict=None):
+    where, params = ("", ()) if source is None else (" WHERE src=?", (source,))
+    sql = "SELECT t,dataset,src,part,line,payload FROM samples" + where + " ORDER BY t,dataset,src,part,line"
+    previous, sample, conflicts = None, {}, set()
+
+    def finish():
+        if conflicts:
+            sample["_conflicts"] = tuple(sorted(conflicts))
+            for key in sorted(conflicts):
+                # Reread provenance only for a contested instant, not every sample.
+                observations = [(ds, sr, pt, ln, obj[key]) for ds, sr, pt, ln, raw in db.execute(
+                    "SELECT dataset,src,part,line,payload FROM samples WHERE t=?" +
+                    (" AND src=?" if source is not None else ""), (previous, *params))
+                    if key in (obj := json.loads(raw))]
+                if report_conflict is not None:
+                    report_conflict(dict(tick=previous, field=key, observations=observations))
+                if key in ("charge_power", "speed"):
+                    threshold = CHARGE_POWER_FLOOR_KW if key == "charge_power" else DRIVE_SPEED_FLOOR_KMH
+                    clean = _clean_charge_power if key == "charge_power" else _clean_speed
+                    states = {bool(v > threshold) for *_, raw in observations if (v := clean(raw)) is not None}
+                    if len(states) == 1:
+                        sample["_active_" + key] = states.pop()
                     else:
-                        values[key] = None
-                yield timer, values
+                        sample["_ambiguous_" + key] = True
+        return _seconds(previous), sample
 
-
-def _merged_samples(zip_path: str) -> Iterator[tuple[int, dict]]:
-    """One dict per second, from the three datasets joined on `timer`."""
-    with zipfile.ZipFile(zip_path) as archive:
-        streams = [
-            _stream(archive, "driving_operation_di", OPERATION_FIELDS),
-            _stream(archive, "driving_power_energy_di", ENERGY_FIELDS),
-            _stream(archive, "driving_status_di", STATUS_FIELDS),
-        ]
-        heap: list[tuple[int, int, dict]] = []
-        for index, stream in enumerate(streams):
-            first = next(stream, None)
-            if first is not None:
-                heapq.heappush(heap, (first[0], index, first[1]))
-        current_timer: int | None = None
-        current: dict[str, Any] = {}
-        while heap:
-            timer, index, values = heapq.heappop(heap)
-            successor = next(streams[index], None)
-            if successor is not None:
-                heapq.heappush(heap, (successor[0], index, successor[1]))
-            if timer != current_timer:
-                if current_timer is not None:
-                    yield current_timer, current
-                current_timer, current = timer, dict(values)
+    for tick, dataset, src, part, line, payload in db.execute(sql, params):
+        if tick != previous:
+            if previous is not None:
+                yield finish()
+            previous, sample, conflicts = tick, {}, set()
+        for key, value in json.loads(payload).items():
+            if key in conflicts:
+                continue
+            if key in sample and sample[key] != value:
+                if key == "vin":
+                    raise ValueError("contradictory vehicle identity")
+                conflicts.add(key)
+                del sample[key]
             else:
-                current.update(values)
-        if current_timer is not None:
-            yield current_timer, current
+                sample[key] = value
+    if previous is not None:
+        yield finish()
+
+
+def ordered_samples(paths: list[str]):
+    with _stage(paths) as db:
+        yield from _ordered(db)
 
 
 # -- records --------------------------------------------------
@@ -235,6 +309,8 @@ class Drive:
     power_max: float | None = None
     power_min: float | None = None
     energy_kwh: float = 0.0
+    energy_seconds: float = 0.0
+    conflicts: dict = field(default_factory=dict)
     range_start: float | None = None
     range_end: float | None = None
 
@@ -257,6 +333,7 @@ class Charge:
     energy_input_kwh: float = 0.0
     energy_dc_kwh: float = 0.0
     peak_power_kw: float = 0.0
+    conflicts: dict = field(default_factory=dict)
     power_sum: float = 0.0
     power_samples: int = 0
     temp_min: float | None = None
@@ -285,6 +362,8 @@ class ExportData:
     timer_start: int | None = None
     timer_end: int | None = None
     samples: int = 0
+    conflicts: dict = field(default_factory=dict)
+    held: list = field(default_factory=list)
     drives: list[Drive] = field(default_factory=list)
     charges: list[Charge] = field(default_factory=list)
     tyres: dict[int, tuple] = field(default_factory=dict)
@@ -299,19 +378,21 @@ class MergedExport:
     tyres: dict[int, tuple] = field(default_factory=dict)
     online: list[tuple[int, int]] = field(default_factory=list)
     files: list[ExportData] = field(default_factory=list)
+    conflicts: dict = field(default_factory=dict)
+    held: list = field(default_factory=list)
 
     @property
     def timer_start(self) -> int | None:
-        starts = [f.timer_start for f in self.files if f.timer_start]
+        starts = [f.timer_start for f in self.files if f.timer_start is not None]
         return min(starts) if starts else None
 
     @property
     def timer_end(self) -> int | None:
-        ends = [f.timer_end for f in self.files if f.timer_end]
+        ends = [f.timer_end for f in self.files if f.timer_end is not None]
         return max(ends) if ends else None
 
 
-def parse_zip(zip_path: str) -> ExportData:
+def _segment(zip_path: str, samples) -> ExportData:
     data = ExportData(path=zip_path)
     drive: Drive | None = None
     drive_last_moving: int | None = None
@@ -330,11 +411,14 @@ def parse_zip(zip_path: str) -> ExportData:
     last_tyre_hour: int | None = None
     tyre_values: dict[str, float | None] = {}
 
-    for timer, values in _merged_samples(zip_path):
+    for timer, values in samples:
         if data.timer_start is None:
             data.timer_start = timer
         data.timer_end = timer
         data.samples += 1
+        disputed = values.get("_conflicts", ())
+        for key in disputed:
+            data.conflicts[key] = data.conflicts.get(key, 0) + 1
         if not data.vin and values.get("vin"):
             data.vin = str(values["vin"])
 
@@ -366,7 +450,7 @@ def parse_zip(zip_path: str) -> ExportData:
             power_kw = volt * amp / 1000.0
 
         # -- drives ---------------------------------------------
-        driving = speed is not None and speed > DRIVE_SPEED_FLOOR_KMH
+        driving = values.get("_active_speed", speed is not None and speed > DRIVE_SPEED_FLOOR_KMH)
         if driving and drive is None:
             drive = Drive(
                 start=timer,
@@ -384,13 +468,15 @@ def parse_zip(zip_path: str) -> ExportData:
             drive_energy = 0.0
         elif driving and drive is not None:
             if drive_last_timer is not None and dt:
-                drive.distance_km += speed * dt / 3600.0
+                if speed is not None:
+                    drive.distance_km += speed * dt / 3600.0
                 if power_kw is not None:
                     drive_energy += power_kw * dt / 3600.0
+                    drive.energy_seconds += dt
             drive.end = timer
             drive_last_moving = timer
             drive_last_timer = timer
-            if speed > (drive.speed_max or 0):
+            if speed is not None and speed > (drive.speed_max or 0):
                 drive.speed_max = speed
             if power_kw is not None:
                 drive.power_max = power_kw if drive.power_max is None else max(drive.power_max, power_kw)
@@ -406,7 +492,7 @@ def parse_zip(zip_path: str) -> ExportData:
             drive.odometer_end = odometer or drive.odometer_end
             drive.soc_end = soc if soc is not None else drive.soc_end
         elif drive is not None:
-            stopped_for = timer - (drive_last_moving or timer)
+            stopped_for = timer - (drive_last_moving if drive_last_moving is not None else timer)
             if stopped_for > MAX_DRIVE_STOP_SECONDS:
                 drive.end = drive_last_moving or drive.end
                 drive.energy_kwh = round(drive_energy, 2)
@@ -420,7 +506,7 @@ def parse_zip(zip_path: str) -> ExportData:
                 drive_last_timer = None
 
         # -- charging -------------------------------------------
-        charging = charge_power is not None and charge_power > CHARGE_POWER_FLOOR_KW
+        charging = values.get("_active_charge_power", charge_power is not None and charge_power > CHARGE_POWER_FLOOR_KW)
         if charging and charge is None:
             charge = Charge(
                 start=timer,
@@ -442,8 +528,9 @@ def parse_zip(zip_path: str) -> ExportData:
                     dt_charge = float(delta)
             charge.end = timer
             charge_last_timer = timer
-            charge.power_sum += charge_power or 0.0
-            charge.power_samples += 1
+            if charge_power is not None:
+                charge.power_sum += charge_power
+                charge.power_samples += 1
             charge.peak_power_kw = max(charge.peak_power_kw, charge_power or 0.0)
             if dt_charge:
                 charge_energy_input += (charge_power or 0.0) * dt_charge / 3600.0
@@ -463,7 +550,7 @@ def parse_zip(zip_path: str) -> ExportData:
             if temp_max is not None:
                 charge.temp_max = temp_max if charge.temp_max is None else max(charge.temp_max, temp_max)
         elif charge is not None:
-            gap = timer - (charge_last_timer or timer)
+            gap = timer - (charge_last_timer if charge_last_timer is not None else timer)
             soc_falling = (
                 soc is not None and charge_last_soc is not None and soc < charge_last_soc
             )
@@ -480,6 +567,17 @@ def parse_zip(zip_path: str) -> ExportData:
                 charge_last_timer = None
                 charge_last_soc = None
 
+        for event, relevant, boundary in ((drive, {"amp","volt","speed","odometer","soc","range"}, "speed"),
+                                          (charge, {"amp","volt","charge_power","soc","range"}, "charge_power")):
+            problems = relevant.intersection(disputed)
+            held = values.get("_ambiguous_" + boundary) or (boundary == "speed" and "odometer" in problems)
+            if event is not None:
+                for key in problems:
+                    event.conflicts[key] = event.conflicts.get(key, 0) + 1
+                if held:
+                    event.conflicts["ambiguous"] = 1
+            elif held:
+                data.held.append((timer, boundary))
         # -- hourly tyre readings -------------------------------
         hour = timer // 3600
         wheel_values = {key: _clean_tpms(values.get(key)) for key in STATUS_FIELDS}
@@ -522,6 +620,9 @@ def parse_zip(zip_path: str) -> ExportData:
     if online_start is not None and online_last is not None:
         data.online.append((online_start, online_last))
 
+    for events in (data.drives, data.charges):
+        data.held.extend((event.start, event.end) for event in events if event.conflicts.get("ambiguous"))
+        events[:] = [event for event in events if not event.conflicts.get("ambiguous")]
     _LOGGER.info(
         "%s: %d samples, %d drives, %d charges, %d tyre hours",
         Path(zip_path).name,
@@ -533,114 +634,17 @@ def parse_zip(zip_path: str) -> ExportData:
     return data
 
 
-# -- merging overlapping windows ------------------------------
-
-#: A gap this small between two records means they are two halves of one event
-#: cut at an export window boundary.
-ADJACENT_SECONDS = 120
+def parse_zip(zip_path: str) -> ExportData:
+    return _segment(zip_path, ordered_samples([zip_path]))
 
 
-def merge_exports(files: list[ExportData]) -> MergedExport:
-    merged = MergedExport(files=files)
-    for item in files:
-        if not merged.vin and item.vin:
-            merged.vin = item.vin
-    merged.drives = _merge_drives([d for f in files for d in f.drives])
-    merged.charges = _merge_charges([c for f in files for c in f.charges])
-    for item in files:
-        merged.tyres.update(item.tyres)
-    spans: list[tuple[int, int]] = []
-    for item in files:
-        spans.extend(item.online)
-    merged.online = _merge_spans(spans, gap=ONLINE_GAP_SECONDS)
-    return merged
-
-
-def _merge_drives(drives: list[Drive]) -> list[Drive]:
-    drives = sorted(drives, key=lambda item: item.start)
-    out: list[Drive] = []
-    for drive in drives:
-        if not out:
-            out.append(drive)
-            continue
-        previous = out[-1]
-        overlap = previous.end - drive.start
-        if overlap > 0:
-            # The same drive described by two windows: keep the longer record.
-            if drive.duration_seconds > previous.duration_seconds:
-                out[-1] = drive
-            continue
-        if drive.start - previous.end <= ADJACENT_SECONDS:
-            # Two halves cut at a window boundary: stitch and sum the integrals.
-            previous.end = drive.end
-            previous.distance_km = round(previous.distance_km + drive.distance_km, 2)
-            previous.energy_kwh = round(previous.energy_kwh + drive.energy_kwh, 2)
-            previous.odometer_end = drive.odometer_end or previous.odometer_end
-            previous.soc_end = drive.soc_end if drive.soc_end is not None else previous.soc_end
-            previous.range_end = drive.range_end or previous.range_end
-            if previous.range_start is None:
-                previous.range_start = drive.range_start
-            previous.speed_max = max(previous.speed_max or 0, drive.speed_max or 0) or None
-            if drive.power_max is not None:
-                previous.power_max = max(previous.power_max or 0, drive.power_max) or None
-            if drive.power_min is not None:
-                previous.power_min = min(previous.power_min or 0, drive.power_min) or None
-            continue
-        out.append(drive)
-    return out
-
-
-def _merge_charges(charges: list[Charge]) -> list[Charge]:
-    charges = sorted(charges, key=lambda item: item.start)
-    out: list[Charge] = []
-    for charge in charges:
-        if not out:
-            out.append(charge)
-            continue
-        previous = out[-1]
-        overlap = previous.end - charge.start
-        if overlap > 0:
-            if charge.duration_seconds > previous.duration_seconds:
-                out[-1] = charge
-            continue
-        if charge.start - previous.end <= ADJACENT_SECONDS:
-            previous.end = charge.end
-            previous.energy_input_kwh = round(
-                previous.energy_input_kwh + charge.energy_input_kwh, 2
-            )
-            previous.energy_dc_kwh = round(previous.energy_dc_kwh + charge.energy_dc_kwh, 2)
-            previous.peak_power_kw = max(previous.peak_power_kw, charge.peak_power_kw)
-            previous.power_sum += charge.power_sum
-            previous.power_samples += charge.power_samples
-            previous.soc_end = charge.soc_end if charge.soc_end is not None else previous.soc_end
-            previous.range_end = charge.range_end or previous.range_end
-            if charge.temp_min is not None:
-                previous.temp_min = (
-                    charge.temp_min if previous.temp_min is None else min(previous.temp_min, charge.temp_min)
-                )
-            if charge.temp_max is not None:
-                previous.temp_max = (
-                    charge.temp_max if previous.temp_max is None else max(previous.temp_max, charge.temp_max)
-                )
-            continue
-        out.append(charge)
-    return out
-
-
-def _merge_spans(spans: list[tuple[int, int]], gap: int) -> list[tuple[int, int]]:
-    if not spans:
-        return []
-    spans = sorted(spans)
-    out = [spans[0]]
-    for start, end in spans[1:]:
-        last_start, last_end = out[-1]
-        if start - last_end <= gap:
-            out[-1] = (last_start, max(last_end, end))
-        else:
-            out.append((start, end))
-    return out
-
-
-def parse_files(paths: list[str]) -> MergedExport:
-    files = [parse_zip(path) for path in paths]
-    return merge_exports(files)
+def parse_files(paths: list[str], *, report_conflict=None) -> MergedExport:
+    paths = sorted(set(paths))
+    if not paths:
+        return MergedExport()
+    with _stage(paths) as db:
+        whole = _segment(paths[0], _ordered(db, report_conflict=report_conflict))
+        files = [whole] if len(paths) == 1 else [
+            _segment(path, _ordered(db, i)) for i, path in enumerate(paths)
+        ]
+    return MergedExport(whole.vin, whole.drives, whole.charges, whole.tyres, whole.online, files, whole.conflicts, whole.held)
